@@ -116,7 +116,7 @@ function convertNodes(body) {
 }
 
 const SUBSCRIPTION = /^https:\/\/7777699\.xyz\/api\/v1\/owo\?OwO=[A-Za-z0-9_-]+$/;
-const PROXY_LINE = /^[ \t]*([^#;\[=\r\n][^=\r\n]*?)\s*=\s*([a-zA-Z][\w-]*)[ \t]*,/gm;
+const PROXY_LINE = /^[ \t]*([^ \t#;\[=\r\n][^=\r\n]*?)[ \t]*=[ \t]*([a-zA-Z][\w-]*)[ \t]*,[^\r\n]*/gm;
 const PROVIDER_NOTICES = new Set([
     "推荐ClashMI，Karing，小火箭客户端",
     "Surge客户端不支持reality节点",
@@ -134,23 +134,64 @@ function readProxySection(body) {
     return { start, end, lines };
 }
 
-function fetchVlessSource(url) {
+function fetchSubscriptionSource(url, parameter, userAgent, label) {
     return new Promise((resolve, reject) => {
         $httpClient.get({
             // The extra query parameter excludes this internal request from the module pattern.
-            url: `${url}&target=Surge`,
-            headers: { "User-Agent": "Mozilla/5.0" },
+            url: `${url}&${parameter}`,
+            headers: { "User-Agent": userAgent },
             timeout: 16,
             "auto-redirect": false,
             "auto-cookie": false,
         }, (error, response, body) => {
-            if (error || !response) return reject(new SyncError("VLESS 源连接失败。"));
+            if (error || !response) return reject(new SyncError(`${label}连接失败。`));
             if (response.status !== 200 || typeof body !== "string") {
-                return reject(new SyncError(`VLESS 源响应异常（HTTP ${Number(response.status) || 0}）。`));
+                return reject(new SyncError(`${label}响应异常（HTTP ${Number(response.status) || 0}）。`));
             }
             resolve(body);
         });
     });
+}
+
+function readClashOrder(body) {
+    const header = /^proxies:[ \t]*(?:#[^\r\n]*)?\r?\n/m.exec(body);
+    if (!header) throw new SyncError("clash.meta 响应缺少 proxies 区段。");
+    const section = body.slice(header.index + header[0].length).split(/\r?\n(?=[A-Za-z][\w-]*[ \t]*:)/, 1)[0];
+    const entries = section.split(/\r?\n/).filter((line) => /^[ \t]*-[ \t]+/.test(line));
+    if (!entries.length) throw new SyncError("clash.meta 响应没有节点。");
+
+    const order = new Map();
+    for (const entry of entries) {
+        const definition = /^[ \t]*-[ \t]+(\{[ \t]*)?name[ \t]*:[ \t]*(.+)$/.exec(entry);
+        if (!definition) throw new SyncError("clash.meta 节点列表格式不受支持。");
+        const scalar = definition[1]
+            ? /^("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^,}]+)[ \t]*(?=[,}])/.exec(definition[2])?.[1]?.trim()
+            : definition[2].trim();
+        if (!scalar) throw new SyncError("clash.meta 节点名格式不受支持。");
+        const name = scalar.startsWith('"') ? JSON.parse(scalar)
+            : scalar.startsWith("'") ? scalar.slice(1, -1).replace(/''/g, "'") : scalar;
+        if (!order.has(name)) order.set(name, order.size);
+    }
+    return order;
+}
+
+async function fetchClashOrder(url) {
+    try {
+        return readClashOrder(await fetchSubscriptionSource(url, "flag=clash.meta", "clash.meta", "clash.meta 排序源"));
+    } catch {
+        console.log("无法读取 clash.meta 节点顺序，本次沿用原有排序。");
+        return new Map();
+    }
+}
+
+function sortProxies(body, order) {
+    if (!order.size) return body;
+    const unmatched = order.size;
+    const definitions = [...body.matchAll(PROXY_LINE)]
+        .map(([line, name]) => ({ line, rank: order.get(name) ?? unmatched }))
+        .sort((left, right) => left.rank - right.rank);
+    let index = 0;
+    return body.replace(PROXY_LINE, () => definitions[index++].line);
 }
 
 function rewrittenHeaders(original) {
@@ -183,9 +224,10 @@ async function replaceSubscription() {
     const notices = lines.filter((line) => line[2].toLowerCase() === "ss" && PROVIDER_NOTICES.has(line[1].trim()));
     const noticeNames = new Set(notices.map((line) => line[1].trim()));
     const hasNativeVless = lines.some((line) => line[2].toLowerCase() === "vless");
-    if (hasNativeVless && !notices.length) return {};
-
-    const nodes = hasNativeVless ? [] : convertNodes(await fetchVlessSource($request.url));
+    const [nodes, clashOrder] = await Promise.all([
+        hasNativeVless ? [] : fetchSubscriptionSource($request.url, "target=Surge", "Mozilla/5.0", "VLESS 源").then(convertNodes),
+        fetchClashOrder($request.url),
+    ]);
     const names = new Set(lines.map((line) => line[1].trim()));
     if (nodes.some((node) => names.has(node.slice(0, node.indexOf(" = "))))) {
         throw new SyncError("VLESS 节点与原列表重名。");
@@ -196,14 +238,15 @@ async function replaceSubscription() {
         const declaration = /^[ \t]*([^=\r\n]+?)\s*=\s*ss[ \t]*,/i.exec(line);
         return declaration && noticeNames.has(declaration[1].trim()) ? "" : line;
     });
-    const prefix = body.slice(0, start) + originalProxies;
-    const separator = !prefix || prefix.endsWith("\n") ? "" : newline;
+    const separator = !originalProxies || originalProxies.endsWith("\n") ? "" : newline;
     const additions = nodes.length ? separator + nodes.join(newline) + newline : "";
     const suffix = noticeNames.size ? removeNoticeReferences(body.slice(end), noticeNames) : body.slice(end);
+    const rewritten = body.slice(0, start) + sortProxies(originalProxies + additions, clashOrder) + suffix;
+    if (rewritten === body) return {};
     console.log(`已保留 ${lines.length - notices.length} 个原节点，追加 ${nodes.length} 个 VLESS 节点。`);
     return {
         headers: rewrittenHeaders($response.headers),
-        body: prefix + additions + suffix,
+        body: rewritten,
     };
 }
 
