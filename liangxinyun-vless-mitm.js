@@ -117,6 +117,10 @@ function convertNodes(body) {
 
 const SUBSCRIPTION = /^https:\/\/7777699\.xyz\/api\/v1\/owo\?OwO=[A-Za-z0-9_-]+$/;
 const PROXY_LINE = /^[ \t]*([^#;\[=\r\n][^=\r\n]*?)\s*=\s*([a-zA-Z][\w-]*)[ \t]*,/gm;
+const PROVIDER_NOTICES = new Set([
+    "推荐ClashMI，Karing，小火箭客户端",
+    "Surge客户端不支持reality节点",
+]);
 
 function readProxySection(body) {
     const header = /^[ \t]*\[Proxy\][ \t]*\r?\n/im.exec(body);
@@ -157,6 +161,18 @@ function rewrittenHeaders(original) {
     return headers;
 }
 
+function removeNoticeReferences(suffix, names) {
+    // Strip exact member references so the original full profile also stays valid.
+    const groupSection = /^[ \t]*\[Proxy Group\][ \t]*\r?\n[\s\S]*?(?=^[ \t]*\[[^\]\r\n]+\][ \t]*\r?$|(?![\s\S]))/im;
+    return suffix.replace(groupSection, (section) => section.replace(
+        /^([ \t]*[^#;\[=\r\n][^=\r\n]*?=[ \t]*)([^\r\n]*)/gm,
+        (_, key, members) => key + members
+            .split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/)
+            .filter((member) => !names.has(member.trim().replace(/^"(.*)"$/, "$1")))
+            .join(","),
+    ));
+}
+
 async function replaceSubscription() {
     if ($request.method !== "GET" || !SUBSCRIPTION.test($request.url) || $response.status !== 200) return {};
 
@@ -164,21 +180,30 @@ async function replaceSubscription() {
     const body = $response.body;
     if (typeof body !== "string") throw new SyncError("无法读取原订阅响应。");
     const { start, end, lines } = readProxySection(body);
-    if (lines.some((line) => line[2].toLowerCase() === "vless")) return {};
+    const notices = lines.filter((line) => line[2].toLowerCase() === "ss" && PROVIDER_NOTICES.has(line[1].trim()));
+    const noticeNames = new Set(notices.map((line) => line[1].trim()));
+    const hasNativeVless = lines.some((line) => line[2].toLowerCase() === "vless");
+    if (hasNativeVless && !notices.length) return {};
 
-    const nodes = convertNodes(await fetchVlessSource($request.url));
+    const nodes = hasNativeVless ? [] : convertNodes(await fetchVlessSource($request.url));
     const names = new Set(lines.map((line) => line[1].trim()));
     if (nodes.some((node) => names.has(node.slice(0, node.indexOf(" = "))))) {
         throw new SyncError("VLESS 节点与原列表重名。");
     }
 
     const newline = body.includes("\r\n") ? "\r\n" : "\n";
-    const prefix = body.slice(0, end);
-    const separator = end === start || prefix.endsWith("\n") ? "" : newline;
-    console.log(`已保留 ${lines.length} 个原节点，追加 ${nodes.length} 个 VLESS 节点。`);
+    const originalProxies = body.slice(start, end).replace(/[^\r\n]+(?:\r?\n|$)/g, (line) => {
+        const declaration = /^[ \t]*([^=\r\n]+?)\s*=\s*ss[ \t]*,/i.exec(line);
+        return declaration && noticeNames.has(declaration[1].trim()) ? "" : line;
+    });
+    const prefix = body.slice(0, start) + originalProxies;
+    const separator = !prefix || prefix.endsWith("\n") ? "" : newline;
+    const additions = nodes.length ? separator + nodes.join(newline) + newline : "";
+    const suffix = noticeNames.size ? removeNoticeReferences(body.slice(end), noticeNames) : body.slice(end);
+    console.log(`已保留 ${lines.length - notices.length} 个原节点，追加 ${nodes.length} 个 VLESS 节点。`);
     return {
         headers: rewrittenHeaders($response.headers),
-        body: prefix + separator + nodes.join(newline) + newline + body.slice(end),
+        body: prefix + additions + suffix,
     };
 }
 
