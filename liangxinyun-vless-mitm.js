@@ -1,6 +1,5 @@
 "use strict";
 
-const PREFIX = "良心云 · ";
 
 class SyncError extends Error {}
 
@@ -98,7 +97,7 @@ function parseNode(link) {
 
     const name = decodeURIComponent(label || "")
         .replace(/[\x00-\x1f\x7f=,;#"\\\[\]]/g, " ").replace(/\s+/g, " ").trim();
-    return { name: PREFIX + (name || `${host}:${port}`), value: fields.join(", ") };
+    return { name: name || `${host}:${port}`, value: fields.join(", ") };
 }
 
 function convertNodes(body) {
